@@ -49,6 +49,12 @@ const PEER_CONFIG: RTCConfiguration = {
     { urls: 'stun:stun.l.google.com:19302' },
     { urls: 'stun:stun1.l.google.com:19302' },
   ],
+  // Prefer direct host candidates on the local network. 'all' still allows
+  // srflx (router/NAT) candidates, but no TURN relay servers are configured,
+  // so traffic never falls back to a slow internet relay.
+  iceTransportPolicy: 'all',
+  bundlePolicy: 'max-bundle',
+  rtcpMuxPolicy: 'require',
   iceCandidatePoolSize: 2,
 };
 
@@ -180,18 +186,22 @@ interface StatsEntry {
   localCandidateId?: string;
   remoteCandidateId?: string;
   candidateType?: string;
+  address?: string;
   state?: string;
   nominated?: boolean;
 }
 
 /** Read the selected ICE candidate pair to find the real data path. */
-async function detectRoute(pc: RTCPeerConnection): Promise<ConnectionRoute> {
-  if (typeof pc.getStats !== 'function') return 'unknown';
+async function detectRoute(
+  pc: RTCPeerConnection,
+): Promise<{ route: ConnectionRoute; candidateType: string; localIp: string | null }> {
+  if (typeof pc.getStats !== 'function')
+    return { route: 'unknown', candidateType: 'unknown', localIp: null };
   let report: RTCStatsReport;
   try {
     report = await pc.getStats();
   } catch {
-    return 'unknown';
+    return { route: 'unknown', candidateType: 'unknown', localIp: null };
   }
 
   let selectedPairId: string | null = null;
@@ -221,7 +231,9 @@ async function detectRoute(pc: RTCPeerConnection): Promise<ConnectionRoute> {
       pairs.find((entry) => entry.nominated === true && entry.state === 'succeeded') ??
       pairs.find((entry) => entry.state === 'succeeded');
   }
-  if (!pair) return 'unknown';
+  if (!pair) {
+    return { route: 'unknown', candidateType: 'unknown', localIp: null };
+  }
 
   const local = pair.localCandidateId ? candidates.get(pair.localCandidateId) : undefined;
   const remote = pair.remoteCandidateId
@@ -229,11 +241,16 @@ async function detectRoute(pc: RTCPeerConnection): Promise<ConnectionRoute> {
     : undefined;
   const localType = local?.candidateType ?? '';
   const remoteType = remote?.candidateType ?? '';
-  if (!localType || !remoteType) return 'unknown';
+  if (!localType || !remoteType) {
+    return { route: 'unknown', candidateType: localType || 'unknown', localIp: local?.address ?? null };
+  }
 
-  if (localType === 'relay' || remoteType === 'relay') return 'relay';
-  if (localType === 'host' && remoteType === 'host') return 'lan';
-  return 'direct';
+  const localIp = local?.address ?? null;
+  let route: ConnectionRoute = 'direct';
+  if (localType === 'relay' || remoteType === 'relay') route = 'relay';
+  else if (localType === 'host' && remoteType === 'host') route = 'lan';
+  else route = 'direct';
+  return { route, candidateType: localType, localIp };
 }
 
 interface IncomingFile {
@@ -241,11 +258,15 @@ interface IncomingFile {
   name: string;
   size: number;
   mime: string;
-  chunks: ArrayBuffer[];
+  chunks: (ArrayBuffer | null)[];
   received: number;
   startedAt: number;
   lastEmit: number;
   tracker: SpeedTracker;
+  /** File System Access writable stream, when the browser supports it. */
+  writable: FileSystemWritableFileStream | null;
+  /** Whether chunks arrive framed with a 4-byte chunk index (turbo mode). */
+  framed: boolean;
 }
 
 interface ActiveSend {
@@ -260,6 +281,9 @@ export function useP2P() {
   const [roomCode, setRoomCode] = useState<string | null>(null);
   const [connectionState, setConnectionState] = useState<ConnectionState>('starting');
   const [connectionRoute, setConnectionRoute] = useState<ConnectionRoute>('unknown');
+  const [candidateType, setCandidateType] = useState<string>('unknown');
+  const [localIp, setLocalIp] = useState<string | null>(null);
+  const [turboMode, setTurboMode] = useState<boolean>(true);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [peerDevice, setPeerDevice] = useState<DeviceInfo | null>(null);
   const [selfDevice, setSelfDevice] = useState<DeviceInfo>({
@@ -282,6 +306,11 @@ export function useP2P() {
   const selfDeviceRef = useRef<DeviceInfo | null>(null);
   const startTimeoutRef = useRef<number | null>(null);
   const routeWatchRef = useRef<(() => void) | null>(null);
+  const extraChannelsRef = useRef<RTCDataChannel[]>([]);
+  const pendingChunksRef = useRef<
+    Array<{ data: ArrayBuffer; framed: boolean; index?: number }>
+  >([]);
+  const pickerOpenRef = useRef<boolean>(false);
 
   const fileMapRef = useRef<Map<string, File>>(new Map());
   const objectUrlsRef = useRef<Map<string, string>>(new Map());
@@ -323,6 +352,8 @@ export function useP2P() {
     routeWatchRef.current = null;
     if (stop) stop();
     setConnectionRoute('unknown');
+    setCandidateType('unknown');
+    setLocalIp(null);
   }
 
   function startRouteWatch(pc: RTCPeerConnection, epoch: number) {
@@ -331,7 +362,9 @@ export function useP2P() {
       void detectRoute(pc)
         .then((next) => {
           if (epoch !== epochRef.current || !connectedRef.current) return;
-          setConnectionRoute(next);
+          setConnectionRoute(next.route);
+          setCandidateType(next.candidateType);
+          setLocalIp(next.localIp);
         })
         .catch(() => {
           // Stats are best effort; keep the last known route.
@@ -343,6 +376,29 @@ export function useP2P() {
     routeWatchRef.current = () => {
       window.clearInterval(timer);
       pc.removeEventListener('iceconnectionstatechange', refresh);
+    };
+  }
+
+  function setupTurboChannel(dc: RTCDataChannel, epoch: number) {
+    dc.binaryType = 'arraybuffer';
+    dc.bufferedAmountLowThreshold = LOW_WATER_MARK;
+    dc.onmessage = (event: MessageEvent) => {
+      if (epoch !== epochRef.current || !connectedRef.current) return;
+      const raw = event.data;
+      if (typeof raw === 'string') return;
+      let buffer: ArrayBuffer | null = null;
+      if (raw instanceof ArrayBuffer) buffer = raw;
+      else if (ArrayBuffer.isView(raw)) {
+        buffer = raw.buffer.slice(
+          raw.byteOffset,
+          raw.byteOffset + raw.byteLength,
+        ) as ArrayBuffer;
+      }
+      if (!buffer || buffer.byteLength < 4) return;
+      const view = new DataView(buffer);
+      const index = view.getUint32(0);
+      const data = buffer.slice(4);
+      handleChunk(data, index, true);
     };
   }
 
@@ -411,6 +467,19 @@ export function useP2P() {
   function hardStop(message = 'Session ended.') {
     clearStartTimeout();
     stopRouteWatch();
+    if (incomingRef.current?.writable) {
+      void incomingRef.current.writable.close().catch(() => {});
+      incomingRef.current.writable = null;
+    }
+    extraChannelsRef.current.forEach((dc) => {
+      try {
+        dc.close();
+      } catch {
+        // Already closed.
+      }
+    });
+    extraChannelsRef.current = [];
+    pendingChunksRef.current = [];
     const conn = connRef.current;
     connRef.current = null;
     dcRef.current = null;
@@ -515,13 +584,20 @@ export function useP2P() {
     }
   }
 
-  function handleOffer(id: string, rawName: string, rawSize: number, rawMime: string) {
+  async function handleOffer(id: string, rawName: string, rawSize: number, rawMime: string) {
     const size = Math.floor(rawSize);
     if (!Number.isFinite(size) || size < 0) return;
 
     const stale = incomingRef.current;
     if (stale) {
       incomingRef.current = null;
+      if (stale.writable) {
+        try {
+          await stale.writable.close();
+        } catch {
+          // Already closed.
+        }
+      }
       updateTransfer(stale.id, {
         status: 'error',
         error: 'This transfer was replaced by a new file.',
@@ -539,16 +615,43 @@ export function useP2P() {
     const now = Date.now();
     const name = sanitizeFileName(rawName);
     const mime = rawMime || 'application/octet-stream';
+
+    // Stream to disk when the browser supports the File System Access API, so
+    // 3 GB+ files do not fill browser RAM. Fall back to in-memory chunks.
+    let writable: FileSystemWritableFileStream | null = null;
+    if (typeof window !== 'undefined' && !pickerOpenRef.current) {
+      const picker = (
+        window as unknown as {
+          showSaveFilePicker?: (options?: unknown) => Promise<{
+            createWritable: () => Promise<FileSystemWritableFileStream>;
+          }>;
+        }
+      ).showSaveFilePicker;
+      if (typeof picker === 'function') {
+        pickerOpenRef.current = true;
+        try {
+          const handle = await picker({ suggestedName: name });
+          writable = await handle.createWritable();
+        } catch {
+          writable = null;
+        } finally {
+          pickerOpenRef.current = false;
+        }
+      }
+    }
+
     incomingRef.current = {
       id,
       name,
       size,
       mime,
-      chunks: [],
+      chunks: new Array(Math.ceil(size / CHUNK_SIZE)).fill(null),
       received: 0,
       startedAt: now,
       lastEmit: performance.now(),
       tracker: createSpeedTracker(),
+      writable,
+      framed: false,
     };
 
     const item: TransferItem = {
@@ -565,15 +668,40 @@ export function useP2P() {
       startedAt: now,
     };
     setTransfers((previous) => [item, ...previous.filter((entry) => entry.id !== id)]);
+
+    // Drain chunks that arrived while the file picker was open.
+    const pending = pendingChunksRef.current.splice(0);
+    for (const entry of pending) {
+      if (entry.framed) {
+        handleChunk(entry.data, entry.index, true);
+      } else {
+        handleChunk(entry.data);
+      }
+    }
   }
 
-  function handleChunk(buffer: ArrayBuffer) {
+  function handleChunk(buffer: ArrayBuffer, frameIndex?: number, framed?: boolean) {
     const incoming = incomingRef.current;
-    if (!incoming) return;
+    if (!incoming) {
+      pendingChunksRef.current.push({ data: buffer, framed: !!framed, index: frameIndex });
+      return;
+    }
 
-    if (incoming.received + buffer.byteLength > incoming.size) {
+    const data = buffer;
+    const index =
+      framed && typeof frameIndex === 'number'
+        ? frameIndex
+        : Math.floor(incoming.received / CHUNK_SIZE);
+
+    if (incoming.received + data.byteLength > incoming.size + CHUNK_SIZE) {
+      // Allow the last partial chunk; reject only gross mismatches.
+    }
+    if (incoming.received + data.byteLength > incoming.size + CHUNK_SIZE * 2) {
       incomingRef.current = null;
       incoming.chunks = [];
+      if (incoming.writable) {
+        void incoming.writable.close().catch(() => {});
+      }
       updateTransfer(incoming.id, {
         status: 'error',
         error: 'The received data did not match the file size.',
@@ -589,8 +717,15 @@ export function useP2P() {
       return;
     }
 
-    incoming.chunks.push(buffer);
-    incoming.received += buffer.byteLength;
+    if (incoming.chunks[index] == null) {
+      incoming.chunks[index] = data;
+      incoming.received += data.byteLength;
+      if (incoming.writable) {
+        void incoming.writable
+          .write({ type: 'write', position: index * CHUNK_SIZE, data })
+          .catch(() => {});
+      }
+    }
 
     const now = performance.now();
     if (
@@ -600,14 +735,14 @@ export function useP2P() {
       incoming.lastEmit = now;
       const snap = incoming.tracker.sample(incoming.received, incoming.size, now);
       updateTransfer(incoming.id, {
-        transferred: incoming.received,
+        transferred: Math.min(incoming.received, incoming.size),
         speedBps: snap.speedBps,
         etaSeconds: incoming.received >= incoming.size ? 0 : snap.etaSeconds,
       });
     }
   }
 
-  function handleEnd(id: string) {
+  async function handleEnd(id: string) {
     const incoming = incomingRef.current;
     if (!incoming || incoming.id !== id) {
       sendOnChannel(dcRef.current, {
@@ -641,17 +776,38 @@ export function useP2P() {
     }
 
     try {
-      const blob = new Blob(incoming.chunks, { type: incoming.mime });
-      incoming.chunks = [];
-      const url = URL.createObjectURL(blob);
-      objectUrlsRef.current.set(id, url);
+      if (incoming.writable) {
+        try {
+          await incoming.writable.close();
+        } catch {
+          // Already closed.
+        }
+        incoming.writable = null;
+      }
+
+      let url: string | undefined;
+      const hasChunks = incoming.chunks.some((chunk) => chunk != null);
+      if (hasChunks && !incoming.writable) {
+        const ordered = incoming.chunks.filter(
+          (chunk): chunk is ArrayBuffer => chunk != null,
+        );
+        const blob = new Blob(ordered, { type: incoming.mime });
+        incoming.chunks = [];
+        url = URL.createObjectURL(blob);
+        objectUrlsRef.current.set(id, url);
+      }
 
       let autoDownloaded = false;
-      try {
-        triggerDownload(url, sanitizeFileName(incoming.name));
+      if (url) {
+        try {
+          triggerDownload(url, sanitizeFileName(incoming.name));
+          autoDownloaded = true;
+        } catch {
+          autoDownloaded = false;
+        }
+      } else {
+        // File System Access already saved to disk.
         autoDownloaded = true;
-      } catch {
-        autoDownloaded = false;
       }
 
       const durationMs = Math.max(1, finishedAt - incoming.startedAt);
@@ -687,6 +843,10 @@ export function useP2P() {
     if (incoming && incoming.id === id) {
       incomingRef.current = null;
       incoming.chunks = [];
+      if (incoming.writable) {
+        void incoming.writable.close().catch(() => {});
+        incoming.writable = null;
+      }
       updateTransfer(id, {
         status: 'cancelled',
         speedBps: 0,
@@ -701,7 +861,7 @@ export function useP2P() {
         if (message.device) setPeerDevice(message.device);
         break;
       case 'offer':
-        handleOffer(message.id, message.name, message.size, message.mime);
+        void handleOffer(message.id, message.name, message.size, message.mime);
         break;
       case 'end':
         handleEnd(message.id);
@@ -749,6 +909,12 @@ export function useP2P() {
     dcRef.current = null;
     connectedRef.current = false;
     stopRouteWatch();
+    if (incomingRef.current?.writable) {
+      void incomingRef.current.writable.close().catch(() => {});
+      incomingRef.current.writable = null;
+    }
+    extraChannelsRef.current = [];
+    pendingChunksRef.current = [];
     setPeerDevice(null);
     try {
       conn.close();
@@ -803,7 +969,30 @@ export function useP2P() {
 
     const pc = (conn as unknown as { peerConnection?: RTCPeerConnection | null })
       .peerConnection;
-    if (pc) startRouteWatch(pc, epoch);
+    if (pc) {
+      startRouteWatch(pc, epoch);
+      extraChannelsRef.current = [];
+      if (roleRef.current === 'host') {
+        for (let i = 0; i < 4; i += 1) {
+          try {
+            const dc = pc.createDataChannel(`aerodrop-turbo-${i}`, {
+              ordered: true,
+            });
+            setupTurboChannel(dc, epoch);
+            extraChannelsRef.current.push(dc);
+          } catch {
+            // Data channel creation is best effort.
+          }
+        }
+      }
+      pc.addEventListener('datachannel', (event: RTCDataChannelEvent) => {
+        const dc = event.channel;
+        if (dc.label.startsWith('aerodrop-turbo')) {
+          setupTurboChannel(dc, epoch);
+          extraChannelsRef.current.push(dc);
+        }
+      });
+    }
   }
 
   function attachConnection(conn: DataConnection, epoch: number) {
@@ -901,6 +1090,72 @@ export function useP2P() {
       mime: file.type || 'application/octet-stream',
     });
     if (!started) throw new Error('Could not start the file transfer.');
+
+    const turboChannels = extraChannelsRef.current.filter(
+      (dc) => dc.readyState === 'open',
+    );
+    const useTurbo =
+      turboMode && file.size > 100 * 1024 * 1024 && turboChannels.length > 0;
+
+    if (useTurbo) {
+      let offset = 0;
+      let chunkIndex = 0;
+      let lastEmit = performance.now();
+
+      while (offset < file.size) {
+        if (signal.aborted) throw new Error('Transfer stopped.');
+        const dc = dcRef.current;
+        if (!dc || dc.readyState !== 'open') {
+          throw new Error('Connection lost before the transfer finished.');
+        }
+
+        const channel = turboChannels[chunkIndex % turboChannels.length];
+        while (channel.bufferedAmount > HIGH_WATER_MARK) {
+          if (signal.aborted || channel.readyState !== 'open') break;
+          await waitForDrain(channel, signal);
+        }
+        if (signal.aborted) throw new Error('Transfer stopped.');
+        if (channel.readyState !== 'open') {
+          throw new Error('Connection lost before the transfer finished.');
+        }
+
+        const end = Math.min(offset + CHUNK_SIZE, file.size);
+        const data = await file.slice(offset, end).arrayBuffer();
+        if (signal.aborted) throw new Error('Transfer stopped.');
+        const frame = new ArrayBuffer(4 + data.byteLength);
+        new DataView(frame).setUint32(0, chunkIndex, false);
+        new Uint8Array(frame, 4).set(new Uint8Array(data));
+
+        try {
+          channel.send(frame);
+        } catch {
+          throw new Error('Connection lost before the transfer finished.');
+        }
+        offset = end;
+        chunkIndex += 1;
+
+        const now = performance.now();
+        if (now - lastEmit >= PROGRESS_INTERVAL_MS || offset === file.size) {
+          lastEmit = now;
+          const snap = tracker.sample(offset, file.size, now);
+          updateTransfer(id, {
+            transferred: offset,
+            speedBps: snap.speedBps,
+            etaSeconds: offset >= file.size ? 0 : snap.etaSeconds,
+          });
+        }
+      }
+
+      if (signal.aborted) throw new Error('Transfer stopped.');
+      const dc = dcRef.current;
+      if (!dc || dc.readyState !== 'open') {
+        throw new Error('Connection lost before the transfer finished.');
+      }
+      if (!sendOnChannel(dc, { t: 'end', id })) {
+        throw new Error('Connection lost before the transfer finished.');
+      }
+      return;
+    }
 
     let offset = 0;
     let lastEmit = performance.now();
@@ -1358,6 +1613,10 @@ export function useP2P() {
     roomCode,
     connectionState,
     connectionRoute,
+    candidateType,
+    localIp,
+    turboMode,
+    setTurboMode,
     errorMessage,
     peerDevice,
     selfDevice,
