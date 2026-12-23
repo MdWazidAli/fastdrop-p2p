@@ -22,6 +22,7 @@ import {
 } from '@/lib/protocol';
 import { createSpeedTracker, type SpeedTracker } from '@/lib/speed';
 import type {
+  ConnectionRoute,
   ConnectionState,
   DeviceInfo,
   Role,
@@ -139,7 +140,12 @@ function sendOnChannel(dc: RTCDataChannel | null, message: ControlMessage): bool
   }
 }
 
-/** Resolve when the data channel queue drains or the transfer is aborted. */
+/**
+ * Resolve when the data channel queue drains to ``bufferedAmountLowThreshold``.
+ * This is fully event-driven: the browser fires ``bufferedamountlow`` once the
+ * queued bytes fall to the low-water mark, so the sender resumes immediately
+ * without polling or timers. Abort and channel close also wake the waiter.
+ */
 function waitForDrain(dc: RTCDataChannel, signal: AbortSignal): Promise<void> {
   return new Promise((resolve) => {
     if (
@@ -152,32 +158,82 @@ function waitForDrain(dc: RTCDataChannel, signal: AbortSignal): Promise<void> {
     }
 
     let settled = false;
-    let pollId: number | null = null;
-
     const finish = () => {
       if (settled) return;
       settled = true;
-      dc.removeEventListener('bufferedamountlow', onLow);
-      signal.removeEventListener('abort', onAbort);
-      if (pollId !== null) window.clearInterval(pollId);
+      if (dc.onbufferedamountlow === finish) dc.onbufferedamountlow = null;
+      dc.removeEventListener('close', finish);
+      signal.removeEventListener('abort', finish);
       resolve();
     };
-    const onLow = () => finish();
-    const onAbort = () => finish();
 
-    dc.addEventListener('bufferedamountlow', onLow);
-    signal.addEventListener('abort', onAbort, { once: true });
-
-    // Fallback poll in case the browser skips the event when the channel closes.
-    pollId = window.setInterval(() => {
-      if (
-        dc.readyState !== 'open' ||
-        dc.bufferedAmount <= dc.bufferedAmountLowThreshold
-      ) {
-        finish();
-      }
-    }, 100);
+    dc.onbufferedamountlow = finish;
+    dc.addEventListener('close', finish);
+    signal.addEventListener('abort', finish, { once: true });
   });
+}
+
+interface StatsEntry {
+  id?: string;
+  type?: string;
+  selectedCandidatePairId?: string;
+  localCandidateId?: string;
+  remoteCandidateId?: string;
+  candidateType?: string;
+  state?: string;
+  nominated?: boolean;
+}
+
+/** Read the selected ICE candidate pair to find the real data path. */
+async function detectRoute(pc: RTCPeerConnection): Promise<ConnectionRoute> {
+  if (typeof pc.getStats !== 'function') return 'unknown';
+  let report: RTCStatsReport;
+  try {
+    report = await pc.getStats();
+  } catch {
+    return 'unknown';
+  }
+
+  let selectedPairId: string | null = null;
+  const pairs: StatsEntry[] = [];
+  const candidates = new Map<string, StatsEntry>();
+
+  report.forEach((raw: unknown) => {
+    if (!raw || typeof raw !== 'object') return;
+    const entry = raw as StatsEntry;
+    if (entry.type === 'transport' && typeof entry.selectedCandidatePairId === 'string') {
+      selectedPairId = entry.selectedCandidatePairId;
+    } else if (entry.type === 'candidate-pair' && typeof entry.id === 'string') {
+      pairs.push(entry);
+    } else if (
+      (entry.type === 'local-candidate' || entry.type === 'remote-candidate') &&
+      typeof entry.id === 'string'
+    ) {
+      candidates.set(entry.id, entry);
+    }
+  });
+
+  let pair = selectedPairId
+    ? pairs.find((entry) => entry.id === selectedPairId)
+    : undefined;
+  if (!pair) {
+    pair =
+      pairs.find((entry) => entry.nominated === true && entry.state === 'succeeded') ??
+      pairs.find((entry) => entry.state === 'succeeded');
+  }
+  if (!pair) return 'unknown';
+
+  const local = pair.localCandidateId ? candidates.get(pair.localCandidateId) : undefined;
+  const remote = pair.remoteCandidateId
+    ? candidates.get(pair.remoteCandidateId)
+    : undefined;
+  const localType = local?.candidateType ?? '';
+  const remoteType = remote?.candidateType ?? '';
+  if (!localType || !remoteType) return 'unknown';
+
+  if (localType === 'relay' || remoteType === 'relay') return 'relay';
+  if (localType === 'host' && remoteType === 'host') return 'lan';
+  return 'direct';
 }
 
 interface IncomingFile {
@@ -203,6 +259,7 @@ export function useP2P() {
   const [role, setRole] = useState<Role>('host');
   const [roomCode, setRoomCode] = useState<string | null>(null);
   const [connectionState, setConnectionState] = useState<ConnectionState>('starting');
+  const [connectionRoute, setConnectionRoute] = useState<ConnectionRoute>('unknown');
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [peerDevice, setPeerDevice] = useState<DeviceInfo | null>(null);
   const [selfDevice, setSelfDevice] = useState<DeviceInfo>({
@@ -224,6 +281,7 @@ export function useP2P() {
   const roomCodeRef = useRef<string | null>(null);
   const selfDeviceRef = useRef<DeviceInfo | null>(null);
   const startTimeoutRef = useRef<number | null>(null);
+  const routeWatchRef = useRef<(() => void) | null>(null);
 
   const fileMapRef = useRef<Map<string, File>>(new Map());
   const objectUrlsRef = useRef<Map<string, string>>(new Map());
@@ -258,6 +316,34 @@ export function useP2P() {
       window.clearTimeout(startTimeoutRef.current);
       startTimeoutRef.current = null;
     }
+  }
+
+  function stopRouteWatch() {
+    const stop = routeWatchRef.current;
+    routeWatchRef.current = null;
+    if (stop) stop();
+    setConnectionRoute('unknown');
+  }
+
+  function startRouteWatch(pc: RTCPeerConnection, epoch: number) {
+    stopRouteWatch();
+    const refresh = () => {
+      void detectRoute(pc)
+        .then((next) => {
+          if (epoch !== epochRef.current || !connectedRef.current) return;
+          setConnectionRoute(next);
+        })
+        .catch(() => {
+          // Stats are best effort; keep the last known route.
+        });
+    };
+    refresh();
+    const timer = window.setInterval(refresh, 2000);
+    pc.addEventListener('iceconnectionstatechange', refresh);
+    routeWatchRef.current = () => {
+      window.clearInterval(timer);
+      pc.removeEventListener('iceconnectionstatechange', refresh);
+    };
   }
 
   function armStartTimeout(epoch: number, message: string) {
@@ -324,6 +410,7 @@ export function useP2P() {
   /** Close the peer, connection, and pending transfers. Safe to call repeatedly. */
   function hardStop(message = 'Session ended.') {
     clearStartTimeout();
+    stopRouteWatch();
     const conn = connRef.current;
     connRef.current = null;
     dcRef.current = null;
@@ -350,6 +437,7 @@ export function useP2P() {
 
   function failConnection(message: string) {
     clearStartTimeout();
+    stopRouteWatch();
     const conn = connRef.current;
     connRef.current = null;
     dcRef.current = null;
@@ -660,6 +748,7 @@ export function useP2P() {
     connRef.current = null;
     dcRef.current = null;
     connectedRef.current = false;
+    stopRouteWatch();
     setPeerDevice(null);
     try {
       conn.close();
@@ -711,6 +800,10 @@ export function useP2P() {
     setConnectionState('connected');
     setErrorMessage(null);
     sendHello(dc);
+
+    const pc = (conn as unknown as { peerConnection?: RTCPeerConnection | null })
+      .peerConnection;
+    if (pc) startRouteWatch(pc, epoch);
   }
 
   function attachConnection(conn: DataConnection, epoch: number) {
@@ -818,7 +911,13 @@ export function useP2P() {
         throw new Error('Connection lost before the transfer finished.');
       }
 
+      const end = Math.min(offset + CHUNK_SIZE, file.size);
+      // Start reading the next chunk now so the disk read overlaps the drain wait.
+      const bufferPromise = file.slice(offset, end).arrayBuffer();
+      void bufferPromise.catch(() => {});
+
       // Flow control: never queue more than HIGH_WATER_MARK on the channel.
+      // waitForDrain wakes on the channel's bufferedamountlow event.
       while (dc.bufferedAmount > HIGH_WATER_MARK) {
         if (signal.aborted || dc.readyState !== 'open') break;
         await waitForDrain(dc, signal);
@@ -828,8 +927,7 @@ export function useP2P() {
         throw new Error('Connection lost before the transfer finished.');
       }
 
-      const end = Math.min(offset + CHUNK_SIZE, file.size);
-      const buffer = await file.slice(offset, end).arrayBuffer();
+      const buffer = await bufferPromise;
       if (signal.aborted) throw new Error('Transfer stopped.');
       if (dc.readyState !== 'open') {
         throw new Error('Connection lost before the transfer finished.');
@@ -1259,6 +1357,7 @@ export function useP2P() {
     role,
     roomCode,
     connectionState,
+    connectionRoute,
     errorMessage,
     peerDevice,
     selfDevice,
