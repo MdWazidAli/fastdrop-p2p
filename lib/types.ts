@@ -16,6 +16,9 @@ export type ConnectionState =
   | 'connected'
   | 'error';
 
+/** How the WebRTC ICE candidate pair carries data. */
+export type ConnectionRoute = 'unknown' | 'lan' | 'direct' | 'relay';
+
 export type TransferDirection = 'send' | 'receive';
 
 export type TransferStatus =

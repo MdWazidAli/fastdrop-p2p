@@ -20,6 +20,7 @@ import { BrandMark } from './BrandMark';
 import { ClipboardPanel } from './ClipboardPanel';
 import { DropZone } from './DropZone';
 import { PairingPanel } from './PairingPanel';
+import { RouteBadge } from './RouteBadge';
 import { Toasts, type ToastMessage } from './Toasts';
 import { TransferList } from './TransferList';
 
@@ -48,6 +49,11 @@ export default function TransferApp() {
     role,
     roomCode,
     connectionState,
+    connectionRoute,
+    candidateType,
+    localIp,
+    turboMode,
+    setTurboMode,
     errorMessage,
     peerDevice,
     selfDevice,
@@ -106,6 +112,16 @@ export default function TransferApp() {
   const isLocalhost = useMemo(() => isLocalhostOrigin(origin), [origin]);
 
   const connected = connectionState === 'connected';
+  const transferring = transfers.some((item) => item.status === 'transferring');
+  const liveSpeedBps = useMemo(
+    () =>
+      transfers.reduce(
+        (total, item) =>
+          total + (item.status === 'transferring' ? item.speedBps : 0),
+        0,
+      ),
+    [transfers],
+  );
 
   function handleFiles(files: File[]) {
     if (files.length === 0) return;
@@ -195,6 +211,28 @@ export default function TransferApp() {
           </div>
 
           <div className="flex min-w-0 flex-col gap-5">
+            {connected && (
+              <>
+                <label className="glass-card flex items-center justify-between gap-3 p-3.5 sm:p-4">
+                  <span className="text-[12px] font-medium text-slate-200">
+                    Turbo multi-channel (4 streams)
+                  </span>
+                  <input
+                    type="checkbox"
+                    checked={turboMode}
+                    onChange={(event) => setTurboMode(event.target.checked)}
+                    className="h-4 w-4 accent-cyan-400"
+                  />
+                </label>
+                <RouteBadge
+                  route={connectionRoute}
+                  candidateType={candidateType}
+                  localIp={localIp}
+                  speedBps={liveSpeedBps}
+                  transferring={transferring}
+                />
+              </>
+            )}
             <DropZone
               connected={connected}
               peerName={peerDevice?.name ?? null}
